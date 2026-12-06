@@ -4,8 +4,6 @@ name: Build ivxp Screen Modifier
 # cari zip, unzip, build, lalu keluarkan .jar sebagai Release + Artifact.
 on:
   push:
-    paths:
-      - '**.zip'
   workflow_dispatch:
 
 permissions:
@@ -82,3 +80,4 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: ivxp Screen Modifier build ${{ github.run_number }}
           files: out/*.jar
+          
