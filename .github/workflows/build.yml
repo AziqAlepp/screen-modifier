@@ -1,0 +1,378 @@
+name: Build V Client APK
+
+# Single-file setup: only this file is needed at .github/workflows/build.yml
+
+on:
+  push:
+  workflow_dispatch:
+    inputs:
+      upstream_repo:
+        description: Base launcher repo (owner/name)
+        default: ZalithLauncher/ZalithLauncher2
+      upstream_ref:
+        description: Branch or tag (leave empty for the default branch)
+        default: ""
+      app_name:
+        description: App name shown on the phone
+        default: V Client
+      abi:
+        description: CPU type (arm64-v8a or all)
+        default: arm64-v8a
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    env:
+      APP_NAME: ${{ inputs.app_name || 'V Client' }}
+    steps:
+      - name: Checkout base launcher (GPL-3.0 source)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.upstream_repo || 'ZalithLauncher/ZalithLauncher2' }}
+          ref: ${{ inputs.upstream_ref }}
+          submodules: recursive
+          lfs: true
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Gradle memory settings
+        run: |
+          mkdir -p ~/.gradle
+          printf 'org.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\nkotlin.daemon.jvmargs=-Xmx3g\norg.gradle.parallel=true\n' >> ~/.gradle/gradle.properties
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Rust toolchain for PetLib (Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android,i686-linux-android
+
+      - name: Install cargo-ndk only if the project uses it
+        run: |
+          if grep -rqs "cargo-ndk\|cargo ndk" --include=*.kts --include=*.gradle --include=*.toml --include=*.properties .; then
+            cargo install cargo-ndk --locked
+          else
+            echo "cargo-ndk not used"
+          fi
+
+      - name: Detect app module
+        run: |
+          set -euo pipefail
+          CANDS=$(grep -rlE "android\.application" --include=build.gradle --include=build.gradle.kts . 2>/dev/null | grep -vE '^\./build\.gradle(\.kts)?$' || true)
+          echo "App module candidates: $CANDS"
+          APP_FILE=$(echo "$CANDS" | grep -i zalith | head -n1 || true)
+          [ -n "$APP_FILE" ] || APP_FILE=$(echo "$CANDS" | head -n1 || true)
+          [ -n "$APP_FILE" ] || { echo "No Android app module found"; ls; exit 1; }
+          APP_DIR=$(dirname "$APP_FILE" | sed 's|^\./||')
+          MODULE=":$(echo "$APP_DIR" | tr '/' ':')"
+          echo "Using app module: $MODULE (dir $APP_DIR)"
+          echo "APP_DIR=$APP_DIR" >> "$GITHUB_ENV"
+          echo "APP_MODULE=$MODULE" >> "$GITHUB_ENV"
+
+      - name: Diagnostics (saved as diag.txt artifact)
+        run: |
+          set +e
+          {
+          echo "== repo =="; git log -1 --format='%H %cd' || true
+          echo "== top-level =="; ls
+          echo "== settings =="; cat settings.gradle* 2>/dev/null | head -60
+          echo "== module: $APP_DIR =="; ls "$APP_DIR"
+          echo "== $APP_DIR/gradle.properties =="; cat "$APP_DIR/gradle.properties" 2>/dev/null | head -60
+          echo "== root gradle.properties =="; cat gradle.properties 2>/dev/null | head -40
+          echo "== module build file (head) =="; cat "$APP_DIR"/build.gradle.kts "$APP_DIR"/build.gradle 2>/dev/null | head -170
+          echo "== manifest =="; cat "$APP_DIR/src/main/AndroidManifest.xml" | head -260
+          echo "== kotlin files (theme/menu/home/splash/main) =="
+          find . -name '*.kt' -not -path './build/*' | grep -iE 'theme|color|menu|splash|mainactivity|home|launcher/|screen' | head -120
+          echo "== theme / color code =="
+          grep -rn "seedColor\|dynamicColor\|ThemeColor\|isDarkTheme\|MaterialKolor\|dynamicColorScheme" --include=*.kt . | head -60
+          echo "== orientation =="
+          grep -rn "requestedOrientation\|screenOrientation" --include=*.kt --include=*.xml . | head -30
+          echo "== storage / folders =="
+          grep -rn "getExternalFilesDir\|\.minecraft\|ExternalStorage" --include=*.kt . | head -40
+          echo "== game menu =="
+          grep -rn "GameMenu\|SpecialMenu\|special_menu\|MenuState\|MenuBox" --include=*.kt . | head -60
+          SRC="$APP_DIR/src/main/java"
+          echo "== ALL SCREEN FILES =="; find "$SRC" -path '*screens*' -name '*.kt' | sort | head -200
+          echo "== SETTINGS SCREENS =="; find "$SRC" -ipath '*settings*' -name '*.kt' | sort | head -60
+          echo "== NAV KEYS =="; grep -rn "NavKey" --include=*.kt "$SRC" | grep -E "object |class " | cut -c1-200 | head -80
+          echo "== TERRACOTTA IN UI =="; grep -rn -i "terracotta" --include=*.kt "$SRC/com/movtery/zalithlauncher/ui" | cut -c1-220 | head -80
+          echo "== THEME DEFAULTS =="; grep -rn "ColorThemeType\|customColor\|colorTheme" --include=*.kt "$SRC" | grep -i "default\|mutableStateOf\|Setting" | cut -c1-220 | head -30
+          echo "== Theme.kt 560-680 =="; sed -n '560,680p' "$SRC/com/movtery/zalithlauncher/ui/theme/Theme.kt"
+          echo "== Menu.kt 90-140 =="; sed -n '90,140p' "$SRC/com/movtery/zalithlauncher/ui/components/Menu.kt"
+          } > diag.txt 2>&1
+          wc -l diag.txt
+          head -n 120 diag.txt
+          true
+
+      - name: Apply V Client (name, logo, animated splash, notice, orientation, folders)
+        run: |
+          set -euo pipefail
+          JD="$APP_DIR/src/main/java/com/vclient/mod"
+          mkdir -p "$JD" "$APP_DIR/src/main/res/mipmap-nodpi"
+          cat > "$JD/VClientInit.java" <<'FL_EOF'
+          package com.vclient.mod;
+
+          import android.app.Activity;
+          import android.app.Application;
+          import android.content.ComponentName;
+          import android.content.ContentProvider;
+          import android.content.ContentValues;
+          import android.content.Context;
+          import android.content.pm.ActivityInfo;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.Gravity;
+          import android.view.ViewGroup;
+          import android.widget.FrameLayout;
+          import android.widget.TextView;
+          import java.io.File;
+
+          /** Starts with the app: creates the game folders and shows the permanent "unofficial" notice. */
+          public class VClientInit extends ContentProvider {
+              private static final String TAG = "vclient_notice";
+              private static String mainClass = "";
+
+              @Override public boolean onCreate() {
+                  Context c = getContext();
+                  if (c == null) return true;
+                  try {
+                      ActivityInfo ai = c.getPackageManager().getActivityInfo(new ComponentName(c, VSplashActivity.class),
+                              PackageManager.GET_META_DATA);
+                      mainClass = ai.metaData.getString("vclient.main", "");
+                  } catch (Throwable ignored) {}
+                  makeFolders(c);
+                  Context app = c.getApplicationContext();
+                  if (app instanceof Application) {
+                      ((Application) app).registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+                          @Override public void onActivityResumed(Activity a) {
+                              if (mainClass.isEmpty() || !a.getClass().getName().equals(mainClass)) return;
+                              ViewGroup content = a.findViewById(android.R.id.content);
+                              if (content == null || content.findViewWithTag(TAG) != null) return;
+                              TextView t = new TextView(a);
+                              t.setTag(TAG);
+                              t.setText("V Client \u00B7 unofficial modified version of Zalith Launcher 2 \u00B7 \u00A9 MovTery (GPL-3.0)");
+                              t.setTextColor(Color.argb(150, 190, 235, 210));
+                              t.setTextSize(9);
+                              t.setPadding(12, 2, 12, 4);
+                              content.addView(t, new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+                          }
+                          @Override public void onActivityCreated(Activity a, Bundle b) {}
+                          @Override public void onActivityStarted(Activity a) {}
+                          @Override public void onActivityPaused(Activity a) {}
+                          @Override public void onActivityStopped(Activity a) {}
+                          @Override public void onActivitySaveInstanceState(Activity a, Bundle b) {}
+                          @Override public void onActivityDestroyed(Activity a) {}
+                      });
+                  }
+                  return true;
+              }
+
+              /** Folders exist from the first start, nothing to create by hand. */
+              private static void makeFolders(Context c) {
+                  try {
+                      File base = c.getExternalFilesDir(null);
+                      if (base == null) base = c.getFilesDir();
+                      String[] dirs = {".minecraft/versions", ".minecraft/mods", ".minecraft/resourcepacks",
+                              ".minecraft/shaderpacks", ".minecraft/saves", ".minecraft/logs"};
+                      for (String d : dirs) new File(base, d).mkdirs();
+                  } catch (Throwable ignored) {}
+              }
+
+              @Override public Cursor query(Uri u, String[] p, String s, String[] a, String o) { return null; }
+              @Override public String getType(Uri u) { return null; }
+              @Override public Uri insert(Uri u, ContentValues v) { return null; }
+              @Override public int delete(Uri u, String s, String[] a) { return 0; }
+              @Override public int update(Uri u, ContentValues v, String s, String[] a) { return 0; }
+          }
+          FL_EOF
+          cat > "$JD/VLogoView.java" <<'FL_EOF'
+          package com.vclient.mod;
+
+          import android.animation.ValueAnimator;
+          import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.LinearGradient;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PathMeasure;
+          import android.graphics.Shader;
+          import android.view.View;
+          import android.view.animation.DecelerateInterpolator;
+
+          /** Animated V logo: the V draws itself, then the name fades in. */
+          final class VLogoView extends View {
+              private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint glow = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint title = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Paint note = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final Path full = new Path();
+              private final Path part = new Path();
+              private float draw;   // 0..1: how much of the V is drawn
+              private float fade;   // 0..1: title / notice opacity
+              private float pulse;  // 0..1: slight breathing after the V is complete
+
+              VLogoView(Context c) {
+                  super(c);
+                  stroke.setStyle(Paint.Style.STROKE);
+                  stroke.setStrokeCap(Paint.Cap.ROUND);
+                  stroke.setStrokeJoin(Paint.Join.ROUND);
+                  glow.setStyle(Paint.Style.STROKE);
+                  glow.setStrokeCap(Paint.Cap.ROUND);
+                  glow.setStrokeJoin(Paint.Join.ROUND);
+                  glow.setColor(0x333DDC84);
+                  title.setColor(0xFFE9FFF3);
+                  title.setTextAlign(Paint.Align.CENTER);
+                  title.setLetterSpacing(0.3f);
+                  title.setFakeBoldText(true);
+                  note.setColor(0xFF8FB9A2);
+                  note.setTextAlign(Paint.Align.CENTER);
+              }
+
+              void play(final Runnable onDone) {
+                  ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+                  a.setDuration(750);
+                  a.setInterpolator(new DecelerateInterpolator());
+                  a.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                      @Override public void onAnimationUpdate(ValueAnimator v) { draw = (float) v.getAnimatedValue(); invalidate(); }
+                  });
+                  a.start();
+                  ValueAnimator f = ValueAnimator.ofFloat(0f, 1f);
+                  f.setStartDelay(600);
+                  f.setDuration(550);
+                  f.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                      @Override public void onAnimationUpdate(ValueAnimator v) { fade = (float) v.getAnimatedValue(); invalidate(); }
+                  });
+                  f.start();
+                  ValueAnimator p = ValueAnimator.ofFloat(0f, 1f);
+                  p.setStartDelay(900);
+                  p.setDuration(1100);
+                  p.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+                      @Override public void onAnimationUpdate(ValueAnimator v) { pulse = (float) v.getAnimatedValue(); invalidate(); }
+                  });
+                  p.start();
+                  postDelayed(onDone, 2200);
+              }
+
+              @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
+                  super.onSizeChanged(w, h, ow, oh);
+                  float cx = w / 2f, cy = h * 0.38f, s = Math.min(w, h) * 0.26f;
+                  full.reset();
+                  full.moveTo(cx - s * 0.62f, cy - s * 0.66f);
+                  full.lineTo(cx, cy + s * 0.70f);
+                  full.lineTo(cx + s * 0.62f, cy - s * 0.66f);
+                  stroke.setShader(new LinearGradient(0, cy - s, 0, cy + s, 0xFFB5FFD0, 0xFF28C86E, Shader.TileMode.CLAMP));
+                  title.setTextSize(Math.min(w, h) * 0.075f);
+                  note.setTextSize(Math.min(w, h) * 0.032f);
+              }
+
+              @Override protected void onDraw(Canvas c) {
+                  int w = getWidth(), h = getHeight();
+                  c.drawColor(0xFF07100C);
+                  float s = Math.min(w, h) * 0.26f;
+                  float scale = 1f + 0.03f * (float) Math.sin(pulse * Math.PI);
+                  c.save();
+                  c.scale(scale, scale, w / 2f, h * 0.38f);
+                  PathMeasure pm = new PathMeasure(full, false);
+                  part.reset();
+                  pm.getSegment(0, pm.getLength() * draw, part, true);
+                  glow.setStrokeWidth(s * 0.42f);
+                  c.drawPath(part, glow);
+                  stroke.setStrokeWidth(s * 0.22f);
+                  c.drawPath(part, stroke);
+                  c.restore();
+
+                  title.setAlpha((int) (255 * fade));
+                  c.drawText("V CLIENT", w / 2f, h * 0.38f + s * 1.45f, title);
+                  note.setAlpha((int) (200 * fade));
+                  c.drawText("Unofficial modified version of Zalith Launcher 2", w / 2f, h * 0.90f, note);
+                  c.drawText("\u00A9 MovTery \u00B7 GPL-3.0", w / 2f, h * 0.90f + note.getTextSize() * 1.5f, note);
+              }
+          }
+          FL_EOF
+          cat > "$JD/VSplashActivity.java" <<'FL_EOF'
+          package com.vclient.mod;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.content.pm.ActivityInfo;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.view.View;
+
+          /** First screen of V Client: animated logo + the required "unofficial modified version" notice. */
+          public class VSplashActivity extends Activity {
+              private boolean started;
+
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
+                          | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                  VLogoView v = new VLogoView(this);
+                  setContentView(v);
+                  v.play(new Runnable() { @Override public void run() { goMain(); } });
+                  v.setOnClickListener(new View.OnClickListener() {
+                      @Override public void onClick(View x) { goMain(); }
+                  });
+              }
+
+              private void goMain() {
+                  if (started || isFinishing()) return;
+                  started = true;
+                  try {
+                      ActivityInfo ai = getPackageManager().getActivityInfo(new ComponentName(this, VSplashActivity.class),
+                              PackageManager.GET_META_DATA);
+                      String main = ai.metaData.getString("vclient.main");
+                      Intent i = new Intent();
+                      i.setClassName(getPackageName(), main);
+                      if (getIntent() != null) {
+                          i.setAction(getIntent().getAction());
+                          i.setData(getIntent().getData());
+                          if (getIntent().getExtras() != null) i.putExtras(getIntent().getExtras());
+                      }
+                      startActivity(i);
+                  } catch (Throwable t) {
+                      // nothing to open: stay on the splash
+                      started = false;
+                      return;
+                  }
+                  finish();
+                  overridePendingTransition(android.R.anim.fade_in, android.R.anim.fade_out);
+              }
+          }
+          FL_EOF
+          base64 -d > "$APP_DIR/src/main/res/mipmap-nodpi/vc_icon.png" <<'FL_B64'
+          iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAMAAABlApw1AAABIFBMVEUMJxkPNiIIGRFS2YsURit3
+          6aVo45oOMB4AAAAYVTSK87KD7q0cZD39/f3+/v4eaUBi3ZVktIRGmGhW45EtjFZ58qkqaUVB0H4A
+          CwYqRzkrdUtpypABPgIHPDQjVzpKuXgLJxkLJxkLJxkLJxk7WkpXyIYMKBlXa2FjroGClYuxurYA
+          VQAxlFzBx8RLjGU6mmMHFxIGEgwGEw0QOyUQOyUGEgwMJxkQOyVZvIJkfXAGEg0LJxkQOyVFyn0G
+          Fg4jYz47t3BmgXIPPCUHEg0POyUAfwA7oWeb/8USJCRDXE9DpGwoPjR82qG+xcL19/cAVVWKoJTR
+          1tMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACeEVHbAAAAYHRSTlP+
+          /v7//////gD/////6r3/////////////+P//BQv//6TUjFH7/xTm//XOA//K//8TpNSk1IwsjP/3
+          UXRR/yn///YrdHQC//8O8f/1/8zAA/TIAAAAAAAAAAAAAAAAAACbZNJwAAALW0lEQVR42tWdeXva
+          PBbFrxyBMGGmBBKaEBIgaZilmWZfJkub6TJv377rfP8vM7LB4EWyjmyZwP2nT5+AfX6+59jGkm1q
+          mOrjw5eLy0uvqiJdjcejx+OPoYRBjjzKV/9wU530fP0RxtHxJBchB+D84cKrugipUchgC3Be9baH
+          9Yd9mOi6oAH4eON5q6M/qKNbmw4sRb6V/gDhHAV4uFxF/dJIxxjAhbea+oM4TzJJyAB8vFxd/bIJ
+          t2mCNMAXb5X1y3rM78DNquuXWc4DuFh9/TIIeoC10J8ioPXTHxAMVAA366I/yMEgC/BlffQH+6JB
+          GuBj1bpd6ie6zXTgcg22e/yINkkBXKyX/kWQZwAP66J7UcfxDpyvn36i7zGAm7VSntiXkvs9EC2r
+          bucduFhL/TLH76cA5+uoPqjJrAM3a6l+lgJy1AB6lfoeduBhXeUHx4IBuYjwa+kPYkwOHESvV+fS
+          Qg/rKz/wEJXcB9Hr1pEEuFxf+fKsukHn1eoXYvZvVccyeqhKvlCW8xDQlyrkh1pZpiqAeKQL1/qF
+          Rv0CgjmEGNGlS/kG8cleuEmxPUD+tmdWVR5jTEbBu8nSQ9nIT+kus6Mz6d/b+nuitnS1RxZb/nAL
+          rEOvLABt/tRE6qeOBQB1wIVustId2P3Q3ESquU9ZB/F4xf+wDy70g1cawGNNsA5JLTxLIQ7RZXIH
+          ALtbzU1gVXJrkUn9jIFTB1zkloMQe7s9aG3NyEPcXNJBTQigt+sAwPN+tfIQoB910K/kObBQGGPc
+          Q0ADBOqgD7tOAMAYB/shDIDvg6ZknhsAMMZTDwH6e+AG2dp1BdCz8FBSq7+oRQRQB71zBeB5bWSV
+          Uw9lhCcKd9Bms+3mXGgeY+TAeShYnvwpg3QQsKhphB0ByBiDR37iZoAOuDCG/erGfgRsNbHzobAD
+          fj4Adh4ERhgDoCDG0FoPGeAgbFG9XeyyDfgzrI1ttg45chAaYRCAwJPq5r65A6CDPoANAAE8tol7
+          KBeghy1ok6HX/cAf8ViMa82OyAdAHbTluQboNWsIwL6pA/vYcpATafA38exjMsY1ZNtJD0VaW4mS
+          /w8cVIMa2Sb4yjF6GcjrNGtABR5S
